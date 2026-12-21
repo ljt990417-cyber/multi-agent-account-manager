@@ -432,21 +432,26 @@ function cancelMorph(el: HTMLElement): void {
   }
 }
 
+function isWindowsPlatform(): boolean {
+  return typeof document !== "undefined" && document.documentElement.dataset.platform === "windows";
+}
+
 export function animateModalMorphOpen(
   cardEl: HTMLElement | null,
   triggerRect: DOMRect | null
 ): void {
   if (!cardEl) return;
   cancelMorph(cardEl);
-  cardEl.classList.add("lg-morph-card");
 
-  if (isLiquidReducedMotion()) {
+  if (isLiquidReducedMotion() || isLiquidPerfMode() || isWindowsPlatform()) {
+    cardEl.classList.remove("lg-morph-card", "lg-morph-ready");
     cardEl.style.transform = "";
     cardEl.style.opacity = "";
-    cardEl.classList.add("lg-morph-ready");
+    cardEl.style.transformOrigin = "";
     return;
   }
 
+  cardEl.classList.add("lg-morph-card");
   cardEl.classList.remove("lg-morph-ready");
   cardEl.style.transformOrigin = "top left";
   cardEl.style.transform = "none";
@@ -467,8 +472,12 @@ export function animateModalMorphOpen(
   const sx = Math.max(0.08, Math.min(1, fromRect.width / Math.max(1, targetRect.width)));
   const sy = Math.max(0.08, Math.min(1, fromRect.height / Math.max(1, targetRect.height)));
 
-  const duration = isLiquidPerfMode() ? 150 : 280;
-  const contentDelay = isLiquidPerfMode() ? 35 : 90;
+  // Apply initial collapsed state synchronously before first paint to prevent a 1-frame full-size flash.
+  cardEl.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
+  cardEl.style.opacity = "0";
+
+  const duration = 240;
+  const contentDelay = 70;
   const start = performance.now();
   let contentReady = false;
 
@@ -507,7 +516,7 @@ export function animateModalMorphClose(
   cardEl: HTMLElement | null,
   triggerRect: DOMRect | null
 ): Promise<void> {
-  if (!cardEl || isLiquidReducedMotion()) {
+  if (!cardEl || isLiquidReducedMotion() || isLiquidPerfMode() || isWindowsPlatform()) {
     return Promise.resolve();
   }
   cancelMorph(cardEl);
@@ -530,7 +539,7 @@ export function animateModalMorphClose(
   const dy = toRect.top - targetRect.top;
   const sx = Math.max(0.08, Math.min(1, toRect.width / Math.max(1, targetRect.width)));
   const sy = Math.max(0.08, Math.min(1, toRect.height / Math.max(1, targetRect.height)));
-  const duration = isLiquidPerfMode() ? 110 : 210;
+  const duration = 190;
   const start = performance.now();
   const overlayEl = cardEl.closest<HTMLElement>(".inline-modal");
   let overlayBgRgba: [number, number, number, number] | null = null;
@@ -546,7 +555,20 @@ export function animateModalMorphClose(
   }
 
   return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(fallbackTimer);
+      activeMorphRafs.delete(cardEl);
+      if (overlayEl) {
+        overlayEl.style.backgroundColor = "";
+      }
+      resolve();
+    };
+    const fallbackTimer = window.setTimeout(finish, duration + 160);
     const frame = (now: number): void => {
+      if (settled) return;
       const t = Math.min(1, (now - start) / duration);
       const p = cubicBezierY(t, 0.2, 0.8, 0.2, 1);
 
@@ -564,20 +586,16 @@ export function animateModalMorphClose(
       if (t < 1) {
         activeMorphRafs.set(cardEl, {
           rafId: requestAnimationFrame(frame),
-          resolve,
+          resolve: finish,
           overlayEl,
         });
       } else {
-        activeMorphRafs.delete(cardEl);
-        if (overlayEl) {
-          overlayEl.style.backgroundColor = "";
-        }
-        resolve();
+        finish();
       }
     };
     activeMorphRafs.set(cardEl, {
       rafId: requestAnimationFrame(frame),
-      resolve,
+      resolve: finish,
       overlayEl,
     });
   });

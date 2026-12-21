@@ -1030,8 +1030,9 @@ pub async fn on_windows_navigation_completed(
       let _ = sender.send(result);
     })
     .map_err(|err| format!("访问 Windows WebView2 失败: {err}"))?;
-  receiver
+  tokio::time::timeout(std::time::Duration::from_secs(6), receiver)
     .await
+    .map_err(|_| "注册 Windows WebView2 导航事件超时".to_string())?
     .map_err(|_| "注册 Windows WebView2 导航事件中断".to_string())?
     .map_err(|err| format!("注册 Windows WebView2 导航事件失败: {err}"))
 }
@@ -2229,8 +2230,9 @@ pub fn verify_desktop_profile_binding(
 
     async move {
       res.map_err(|e| format!("访问 Windows WebView2 失败: {e}"))?;
-      rx
+      tokio::time::timeout(std::time::Duration::from_secs(6), rx)
         .await
+        .map_err(|_| "核对 Windows WebView2 数据目录超时".to_string())?
         .map_err(|_| "核对 Windows WebView2 数据目录中断".to_string())?
     }
   }

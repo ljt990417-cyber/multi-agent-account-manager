@@ -3552,8 +3552,16 @@ let desktopOverlaySyncSeq = 0;
 
 function waitNextFramePainted(): Promise<void> {
   return new Promise((resolve) => {
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(done, 64);
     requestAnimationFrame(() => {
-      requestAnimationFrame(() => resolve());
+      requestAnimationFrame(done);
     });
   });
 }
@@ -9194,7 +9202,7 @@ async function setModal(
     }
     suppressStateChangedRenderDuringSetModal = true;
     try {
-      await invoke<void>("set_modal_active", { active: false });
+      await invokeWithTimeout<void>("set_modal_active", { active: false }, 5000);
     } catch (err) {
       if (seq === desktopOverlaySyncSeq) {
         lastSyncedDesktopOverlayActive = true;
@@ -9230,6 +9238,25 @@ async function setModal(
 }
 
 let navSwitchGen = 0;
+let quotaSyncRunning = false;
+
+function invokeWithTimeout<T>(cmd: string, args: Record<string, unknown>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(t("操作超时，请稍后重试")));
+    }, timeoutMs);
+    invoke<T>(cmd, args).then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 async function callCommand(
   cmd: string,
@@ -9239,6 +9266,7 @@ async function callCommand(
   const isNavCmd =
     cmd === "switch_account" || cmd === "select_group_chat" || cmd === "select_provider";
   const isGroupSendCmd = cmd === "send_group_message";
+  const isQuotaSyncCmd = cmd === "trigger_quota_sync";
   if (isNavCmd) {
     const myGen = ++navSwitchGen;
     saveScrollPosition();
@@ -9251,7 +9279,7 @@ async function callCommand(
       restoreScrollPosition();
     }
     try {
-      const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
+      const nextSnap = await invokeWithTimeout<ManagerSnapshot>(cmd, args, 20000);
       if (myGen !== navSwitchGen) return true;
       if (acceptSnapshot(nextSnap)) {
         syncViewModeFromSnapshot(snapshot!);
@@ -9288,24 +9316,30 @@ async function callCommand(
       restoreScrollPosition();
     }
   }
-  if (busy) return false;
-  busy = true;
-  saveScrollPosition();
-  if (optimisticTarget) {
-    optimisticSwitching = optimisticTarget;
-    if (snapshot) {
-      snapshot = { ...snapshot, activeAccount: null };
+  if (isQuotaSyncCmd) {
+    if (quotaSyncRunning) return false;
+    quotaSyncRunning = true;
+    try {
+      const nextSnap = await invokeWithTimeout<ManagerSnapshot>(cmd, args, 45000);
+      if (acceptSnapshot(nextSnap)) {
+        syncViewModeFromSnapshot(snapshot!);
+      }
+      return true;
+    } catch (err) {
+      if (snapshot) {
+        snapshot = { ...snapshot, notice: String(err) };
+      }
+      return false;
+    } finally {
+      quotaSyncRunning = false;
+      if (modal.kind === "none") {
+        saveScrollPosition();
+        render();
+        restoreScrollPosition();
+      }
     }
-    render();
-    restoreScrollPosition();
   }
-  try {
-    const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
-    if (acceptSnapshot(nextSnap)) {
-      syncViewModeFromSnapshot(snapshot!);
-    }
-    return true;
-  } catch (err) {
+  const assignModalError = (message: string): boolean => {
     if (
       (cmd === "add_account" && modal.kind === "add") ||
       (cmd === "rename_account" && modal.kind === "rename") ||
@@ -9323,8 +9357,44 @@ async function callCommand(
         (modal.kind === "external-agents" || modal.kind === "brain")) ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
-      modal.error = String(err);
-    } else if (snapshot) {
+      modal.error = message;
+      return true;
+    }
+    return false;
+  };
+  if (busy) {
+    const busyMsg = t("当前有其他操作正在执行，请稍候重试");
+    if (!assignModalError(busyMsg) && snapshot) {
+      snapshot = { ...snapshot, notice: busyMsg };
+    }
+    return false;
+  }
+  busy = true;
+  saveScrollPosition();
+  if (optimisticTarget) {
+    optimisticSwitching = optimisticTarget;
+    if (snapshot) {
+      snapshot = { ...snapshot, activeAccount: null };
+    }
+    render();
+    restoreScrollPosition();
+  }
+  const timeoutMs =
+    cmd === "add_account" ||
+    cmd === "rename_account" ||
+    cmd === "import_account_cookies" ||
+    cmd === "clear_account_data" ||
+    cmd === "batch_set_lightweight_chat"
+      ? 30000
+      : 20000;
+  try {
+    const nextSnap = await invokeWithTimeout<ManagerSnapshot>(cmd, args, timeoutMs);
+    if (acceptSnapshot(nextSnap)) {
+      syncViewModeFromSnapshot(snapshot!);
+    }
+    return true;
+  } catch (err) {
+    if (!assignModalError(String(err)) && snapshot) {
       snapshot = { ...snapshot, notice: String(err) };
     }
     return false;
@@ -30426,12 +30496,34 @@ function patchSyncModalStatusInPlace(nextSnap: ManagerSnapshot): boolean {
   return true;
 }
 
+function addOrRenameModalVisualSignature(s: ManagerSnapshot): string {
+  return JSON.stringify({
+    pools: (s.proxyPools ?? []).map((p) => [
+      p.id,
+      p.name,
+      p.dynamicRotating,
+      p.proxies.length,
+      (p.subscriptionNodes ?? []).filter((n) => n.enabled).length,
+    ]),
+    relayEnabled: Boolean(s.settings?.relayProxy?.enabled),
+    conflicts: s.conflicts.length,
+  });
+}
+
 function shouldDeferStateChangedWhileModalOpen(
   prevSnapshot: ManagerSnapshot | null,
   nextSnapshot: ManagerSnapshot
 ): boolean {
   if (suppressStateChangedRenderDuringSetModal) return true;
   if (modal.kind === "none") return false;
+  if (
+    (modal.kind === "add" || modal.kind === "rename") &&
+    !modal.saving &&
+    prevSnapshot &&
+    addOrRenameModalVisualSignature(prevSnapshot) === addOrRenameModalVisualSignature(nextSnapshot)
+  ) {
+    return true;
+  }
   if (
     modal.kind === "group" &&
     !modal.saving &&

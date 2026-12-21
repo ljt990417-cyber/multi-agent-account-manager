@@ -319,9 +319,14 @@ impl SessionManager {
       } else {
         #[cfg(desktop)]
         if win_cold_summary.is_none() {
-          self
-            .refresh_account_cookie_expiry(app, created_key.clone(), true)
-            .await;
+          let mgr_exp = Arc::clone(self);
+          let app_exp = app.clone();
+          let key_exp = created_key.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_exp
+              .refresh_account_cookie_expiry(&app_exp, key_exp, true)
+              .await;
+          });
         }
       }
 

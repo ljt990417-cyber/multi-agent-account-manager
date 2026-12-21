@@ -2534,11 +2534,16 @@ impl SessionManager {
       platform::configure_macos_navigation_delegate(webview, on_failed).await?;
     }
     #[cfg(windows)]
-    if uses_proxy {
+    {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
       let load_gen_win = Arc::clone(load_gen);
+      let fail_notice = if uses_proxy {
+        "页面加载失败，请检查该账号的代理地址和连接"
+      } else {
+        "页面加载失败，请检查网络连接或为该账号配置独立代理"
+      };
       platform::on_windows_navigation_completed(webview, move |result| {
         let mgr = Arc::clone(&mgr);
         let app = app.clone();
@@ -2560,13 +2565,9 @@ impl SessionManager {
                 .await;
             }
             Err(()) => {
-              mgr.fail_initial_proxy_load(
-                &app,
-                key,
-                view_instance_id,
-                "页面加载失败，请检查该账号的代理地址和连接",
-              )
-              .await;
+              mgr
+                .fail_initial_proxy_load(&app, key, view_instance_id, fail_notice)
+                .await;
             }
           }
         });
@@ -2660,19 +2661,21 @@ impl SessionManager {
       });
     }
 
-    if uses_proxy {
+    {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
+      let timeout_secs = if uses_proxy { 15 } else { 25 };
+      let timeout_notice = if uses_proxy {
+        "页面加载超时，请检查该账号的代理地址和连接"
+      } else {
+        "页面加载超时，请检查网络连接或为该账号配置独立代理"
+      };
       tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        mgr.fail_initial_proxy_load(
-          &app,
-          key,
-          view_instance_id,
-          "页面加载超时，请检查该账号的代理地址和连接",
-        )
-        .await;
+        tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
+        mgr
+          .fail_initial_proxy_load(&app, key, view_instance_id, timeout_notice)
+          .await;
       });
     }
     Ok(())
